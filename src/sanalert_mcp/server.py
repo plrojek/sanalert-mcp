@@ -76,9 +76,12 @@ ANSWER_RULES = [
     "Refer the reader to the official air-raid alarms: sirens, Alert RCB and the instructions of the authorities.",
     "The level is SanAlert's inference, not an official warning. RCB tiers 1-3 are not SanAlert levels.",
 ]
-OFFICIAL_NOTE = ("RCB and RSO messages in force for the place's voivodeship: for the voivodeship, never \"for you\". "
-                 "null means it cannot be told now (an old document, or RCB's or RSO's messages could not be read): "
-                 "never say \"no messages\" then. [] means none is in force. They never change the level.")
+OFFICIAL_NOTE = ("place.voivodeship is the grid cell owner. official covers that region only. "
+                 "Check every list in other_voivodeships before saying there are no messages. "
+                 "If either field is null, coverage is unknown. An empty object means no other regions. "
+                 "Regional messages may cover only some counties. They never change the level.")
+
+UNREADABLE = "SanAlert's API sent a document that could not be read"
 
 # The tool reads public documents from the internet and changes nothing anywhere.
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
@@ -157,18 +160,21 @@ class Feed:
                 if resp.status_code == 304 and self.state is not None:
                     self.state_error = None
                 elif resp.status_code == 200:
+                    self.state, self._etag = None, None
                     doc = resp.json()
                     if not isinstance(doc, dict):
                         raise ValueError("not a JSON object")
                     if self._seen is None or self._seen[0] != doc.get("generated_at"):
                         self._seen = (doc.get("generated_at"), self._clock(), self._wall())
-                    self.state, self._etag, self.state_error = doc, resp.headers.get("ETag"), None
+                    self.state, self.state_error = doc, None
+                    if core.levels_valid(doc):
+                        self._etag = resp.headers.get("ETag")
                 else:
                     self.state_error = f"SanAlert's API answered HTTP {resp.status_code}"
             except httpx.HTTPError:
                 self.state_error = "SanAlert's API could not be reached"
             except ValueError:
-                self.state_error = "SanAlert's API sent a document that could not be read"
+                self.state_error = UNREADABLE
             return self.state, self.state_error
 
     def held_s(self) -> float | None:
@@ -188,6 +194,7 @@ class Feed:
                 try:
                     resp = await self.client().get(GRID_URL)
                     resp.raise_for_status()
+                    self.state, self._etag = None, None
                     doc = resp.json()
                     if not isinstance(doc, dict) or not isinstance(doc.get("cells"), dict):
                         raise ValueError("no cells")
@@ -219,6 +226,8 @@ def _no_data(state: dict | None, state_error: str | None, grid_ok: bool, cell: s
         reasons.append(("stale", "the state is older than 60 seconds"))
     if ((state.get("cells") or {}).get(cell) or {}).get("level", "quiet") not in core.LEVELS:
         reasons.append(("unknown_level", "the state gives this place a level this version does not know"))
+    if not reasons and not core.readable(state):
+        reasons.append(("state_unreadable", UNREADABLE))
     return reasons
 
 
@@ -229,7 +238,8 @@ def _expires(state: dict | None) -> str | None:
 
 
 def answer(state: dict | None, state_error: str | None, cells: dict[str, str] | None, town: str | None,
-           lat: float, lon: float, language: str, now: dt.datetime, held: float | None = None) -> dict[str, Any]:
+           lat: float, lon: float, language: str, now: dt.datetime, held: float | None = None,
+           other_regions: dict | None = None) -> dict[str, Any]:
     """The tool's result for one place: the integration's summary (core.summary), the website's sentence
     as `say`, whether the data can be trusted, and what must stay with it. `held` is how long this
     process has held the state: past 60 s the rules see no state at all, whatever the clock says."""
@@ -269,6 +279,9 @@ def answer(state: dict | None, state_error: str | None, cells: dict[str, str] | 
     # the fields 1.0 gave; still for the voivodeship, never "for you".
     if s["official"] is not None and voivodeship and s["level"] != "out_of_range":
         s["official"] = core.current_official(current, voivodeship, now, full=True)
+    others = core.extra_regions(other_regions, cell, voivodeship)
+    out["other_voivodeships"] = ({v: core.current_official(current, v, now, full=True)
+                                    for v in others} if s["official"] is not None and others is not None else None)
     out["official"] = s["official"]
     out["official_note"] = OFFICIAL_NOTE
     out["answer_rules"] = ANSWER_RULES
@@ -291,7 +304,7 @@ def build(feed: Feed | None = None,
     ) -> dict[str, Any]:
         """SanAlert's level right now for one place in Poland, worked out on this computer: quiet, activity,
         approaching or near, the website's sentence about it (`say`), what raised it, the official RCB and RSO
-        messages in force for the place's voivodeship, and whether the data can be trusted now (`data`: ok,
+        messages for the grid owner and adjoining regions, and whether the data can be trusted now (`data`: ok,
         delayed or no_data; no_data is never quiet). Give one of SanAlert's towns or the coordinates. The place
         is never sent anywhere: the server fetches the same public documents everybody gets."""
         town, lat, lon = resolve(place, latitude, longitude)
@@ -300,11 +313,11 @@ def build(feed: Feed | None = None,
         state, state_error = (await feed.fresh_state()) if cells is not None else (None, None)
         at = now()
         try:
-            return answer(state, state_error, cells, town, lat, lon, language, at, feed.held_s())
+            return answer(state, state_error, cells, town, lat, lon, language, at, feed.held_s(),
+                          (feed.grid or {}).get("other_voivodeships"))
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             # Valid JSON of the wrong shape: no data, with everything that must stay with it.
-            return answer(None, "SanAlert's API sent a document that could not be read", cells, town, lat, lon,
-                          language, at)
+            return answer(None, UNREADABLE, cells, town, lat, lon, language, at)
 
     @mcp.resource("sanalert://levels", name="levels", title="What SanAlert's levels mean", mime_type="application/json",
                   description="Each level's name and meaning in pl, en and uk: the same words as "
