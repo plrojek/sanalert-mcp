@@ -309,6 +309,18 @@ async def test_a_document_of_the_wrong_shape_is_no_data_and_keeps_the_notice():
     assert out["pass_through"]["neptun_link_text"] == NEPTUN_TEXT
 
 
+@pytest.mark.parametrize("odd", [
+    {"cells": None}, {"cells": []}, {"cells": {"498:151": {"level": "severe"}}}, {"v": 2}, {"health": "ok"},
+    {"health": {"status": "partial"}}, {"cells": {PRZEMYSL_CELL: "near"}},
+])
+async def test_a_document_that_cannot_be_read_is_no_data_never_quiet(odd):
+    """Only a cell missing from a map we can read is quiet (core.readable). Most of these read as quiet
+    until 30.12.2026."""
+    out = await level(setup(FakeAPI(a_state(**odd))), place="Przemyśl")
+    assert (out["level"], out["data"], out["no_data_codes"]) == ("no_data", "no_data", ["state_unreadable"])
+    assert out["no_data_reasons"] == [server.UNREADABLE] and out["official"] is None
+
+
 async def test_without_the_grid_the_reason_is_the_grid_alone():
     out = await level(setup(FakeAPI(fail={server.GRID_URL})), place="Przemyśl")
     assert out["no_data_reasons"] == ["SanAlert's grid could not be read, so the place's square is not known"]
@@ -349,7 +361,8 @@ def test_1_1_codes_expiry_full_official_roles_and_the_towns_resource():
     cell = server.core.cell_id(51.14, 23.47)
     msg = {"source": "rcb", "class": "precaution", "title": "Stopień 1 z 3", "text": "Treść.", "url": "u",
            "date": "2026-11-01", "first_seen": stamp, "regions": ["lubelskie"], "powiats": ["0602"]}
-    state = {"generated_at": stamp, "levels_valid": True, "health": {"status": "ok"}, "cells": {},
+    state = {"v": 1, "generated_at": stamp, "levels_valid": True, "health": {"status": "ok", "sources": {n: {"status": "ok"} for n in ("rcb", "rso")}},
+           "cells": {},
              "official": [msg], "notice": {"pl": "n", "en": "n", "uk": "n"},
              "attribution": [{"name": "NEPTUN", "url": "https://neptun.in.ua", "role": "tracked objects, UA alarms",
                               "roles": {"pl": "śledzone obiekty, alarmy w Ukrainie", "en": "tracked objects, UA alarms",
@@ -384,3 +397,53 @@ def test_the_levels_resource_says_what_each_level_means_in_each_language():
     assert set(body["levels"]) == {"quiet", "activity", "approaching", "near", "unknown"}
     assert body["levels"]["approaching"]["pl"]["name"] == "Zbliża się" and body["levels"]["unknown"]["en"]["name"] == "No data"
     assert all(body["levels"][k][lang]["meaning"] for k in body["levels"] for lang in ("pl", "en", "uk"))
+
+
+@pytest.mark.parametrize("odd", [{"levels_valid": False}, {"cells": {"498,151": {"level": "near"}}}, {"v": True}])
+async def test_a_withdrawal_ends_quiet_and_drops_the_etag(odd):
+    api, clock = FakeAPI(), Clock()
+    mcp = setup(api, clock)
+    assert (await level(mcp, place="Przemyśl"))["level"] == "quiet"
+    api.state, api.etag = a_state(**odd), '"s2"'
+    clock.t += 10
+    assert (await level(mcp, place="Przemyśl"))["level"] == "no_data"
+    api.state = a_state()
+    clock.t += 10
+    assert (await level(mcp, place="Przemyśl"))["level"] == "quiet"
+    assert "If-None-Match" not in api.requests[-1].headers
+
+
+async def test_unreadable_official_area_is_not_an_all_clear():
+    doc = a_state(official=[{"class": "shelter", "source": "rcb"}])
+    out = await level(setup(FakeAPI(doc)), place="Przemyśl")
+    assert out["level"] == "quiet" and out["official"] is None
+
+
+async def test_regional_warnings_beside_the_cell_owner():
+    for lat, lon, county in [(51.167, 23.070, "0603"), (51.150, 23.025, "0617"), (50.670, 22.330, "0605"),
+                             (51.143, 23.471, "0662"), (51.246, 22.568, "0663")]:
+        cell = core.cell_id(lat, lon)
+        owner = "podkarpackie" if cell == "506:148" else "lubelskie"
+        others = ["lubelskie"] if owner == "podkarpackie" else []
+        alert = {"source": "rcb", "class": "shelter", "title": "Alert", "regions": ["lubelskie"],
+                 "powiats": [county], "date": NOW.date().isoformat(), "cancelled": False, "url": "u",
+                 "first_seen": NOW.isoformat(), "updates": []}
+        grid = {"v": 1, "cells": {cell: owner}, "other_voivodeships": {cell: others}}
+        out = await level(setup(FakeAPI(a_state(official=[alert]), grid)), latitude=lat, longitude=lon)
+        assert bool(out["official"]) == (owner == "lubelskie")
+        assert [m["url"] for m in out["other_voivodeships"].get("lubelskie", [])] == (["u"] if others else [])
+
+
+async def test_mixed_sources_and_unknown_border_metadata():
+    alert = {"source": "rcb", "class": "shelter", "regions": ["podkarpackie"], "first_seen": NOW.isoformat()}
+    doc = a_state(official=[alert, dict(alert, source="future")])
+    out = await level(setup(FakeAPI(doc)), place="Przemyśl")
+    assert [m["source"] for m in out["official"]] == ["rcb", "future"]
+    assert out["other_voivodeships"] is None
+    out = await level(setup(FakeAPI(doc, dict(GRID, other_voivodeships={}))), place="Przemyśl")
+    assert out["other_voivodeships"] == {}
+
+
+async def test_an_extra_channel_does_not_change_the_place_result():
+    out = await level(setup(FakeAPI(a_state(cells=NEAR, cap={"items": [{"id": "extra"}]}))), place="przemysl")
+    assert out["level"] == "near" and out["official"] == []

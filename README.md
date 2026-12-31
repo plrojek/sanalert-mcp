@@ -34,8 +34,9 @@ the rest of its list; Polish letters optional, and Warsaw and Cracow work too), 
 | `reason_code`, `kind`, `km`, `eta_min`, `course_known`, `lost_at`, `oblast`, `raion`, `threat` | what raised the level, as the website shows it |
 | `risk`, `confidence`, `degraded` | as in the state; `degraded` means the data may be delayed |
 | `data`, `no_data_reasons`, `no_data_codes`, `data_age_s`, `generated_at`, `expires_at` | whether the level can be trusted now, and why not: `no_data_codes` (1.1.0) are `not_ready`, `stale`, `levels_not_valid`, `health_unknown` (as the remote server's), `grid_unreadable`, `state_unreadable`, `no_time`, `unknown_level`; after `expires_at` (`generated_at` + 60 s) the answer is no data |
-| `place` | the town or the point, its square (`cell`) and voivodeship |
-| `official` | RCB and RSO messages in force for the voivodeship; `null` while that cannot be told. Since 1.1.0 each also has the remote server's `class`, `text`, `regions_in_force` and `powiats` |
+| `place` | the town or the point, its square (`cell`) and the voivodeship that square belongs to |
+| `other_voivodeships` | messages by adjoining region. Check every list before saying there are none. An empty object means no neighbours, null means unknown. |
+| `official` | messages in force for that voivodeship only; `null` while that cannot be told. Since 1.1.0 each also has the remote server's `class`, `text`, `regions_in_force` and `powiats` |
 | `notice`, `attribution`, `pass_through` | what has to stay with the data wherever it is shown |
 
 The towns `place` accepts are also a resource, `sanalert://towns` (1.1.0), with their coordinates.

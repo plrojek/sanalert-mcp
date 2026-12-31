@@ -36,6 +36,16 @@
    }
   },
   {
+   "name": "alarm.gov.pl",
+   "url": "https://alarm.gov.pl",
+   "role": "official layer",
+   "roles": {
+    "pl": "warstwa oficjalna",
+    "en": "official layer",
+    "uk": "офіційний шар"
+   }
+  },
+  {
    "name": "OCHA, SSPE Kartographia (geoBoundaries)",
    "url": "https://www.geoboundaries.org",
    "role": "raion boundaries of Ukraine, CC BY 3.0 IGO",

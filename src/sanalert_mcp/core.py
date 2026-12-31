@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from zoneinfo import ZoneInfo
 
 WARSAW = ZoneInfo("Europe/Warsaw")
 MAX_AGE_S = 60                          # rule 2: older than this by our clock is no data
 LEVELS = ("quiet", "activity", "approaching", "near")
+HEALTH = ("ok", "degraded", "unknown")
 # The sensor's states: the four levels, rule 2's "no data", and a place outside Poland's grid.
 STATES = (*LEVELS, "no_data", "out_of_range")
 LANGUAGES = ("pl", "en", "uk")
@@ -34,32 +36,97 @@ def age_s(state: dict, now: dt.datetime) -> float | None:
     return (now - at).total_seconds() if at else None
 
 
+CELL = re.compile(r"(?:0|-?[1-9][0-9]*):(?:0|-?[1-9][0-9]*)")
+
+
+def readable(state: dict | None) -> bool:
+    """Whether the document has what the rules stand on: the version, a time, `levels_valid`, a health word
+    of the contract, and a map whose every listed cell has a level we know. Only in such a map is a cell
+    that is not listed quiet (rule 3); any other document says nothing, as on the website
+    (web/src/lib/accept.ts) and in the apps. Until 30.12.2026 one with no `cells` read as quiet here."""
+    if not isinstance(state, dict) or type(state.get("v")) is not int or state["v"] != 1:
+        return False
+    if not _parse(state.get("generated_at")):
+        return False
+    health, cells = state.get("health"), state.get("cells")
+    return (isinstance(state.get("levels_valid"), bool) and isinstance(health, dict) and health.get("status") in HEALTH
+            and isinstance(cells, dict) and all(isinstance(k, str) and CELL.fullmatch(k)
+                                               and isinstance(c, dict) and c.get("level") in LEVELS
+                                               for k, c in cells.items()))
+
+
+def levels_valid(state: dict | None) -> bool:
+    return readable(state) and state["levels_valid"] and state["health"]["status"] != "unknown"
+
+
 def level(state: dict | None, cell: str, in_poland: bool, now: dt.datetime) -> str:
     """The place's level, or "no_data" whenever rule 2 says so, or "out_of_range" outside Poland."""
     if not in_poland:
         return "out_of_range"
-    if not state or state.get("levels_valid") is not True or (state.get("health") or {}).get("status") == "unknown":
+    if not levels_valid(state):
         return "no_data"
-    age = age_s(state, now)
-    if age is None or age > MAX_AGE_S:
+    if age_s(state, now) > MAX_AGE_S:
         return "no_data"
-    got = ((state.get("cells") or {}).get(cell) or {}).get("level", "quiet")
-    return got if got in LEVELS else "no_data"
+    return state["cells"].get(cell, {}).get("level", "quiet")
 
 
 def degraded(state: dict | None) -> bool:
-    return bool(state) and (state.get("health") or {}).get("status") == "degraded"
+    return readable(state) and state["health"]["status"] == "degraded"
 
 
 def official_available(state: dict | None, now: dt.datetime) -> bool:
-    """Whether the official layer can be told at all: a document no older than rule 2's 60 s, with
-    RCB's and RSO's feeds both readable. Without it "no message" would be a guess, not a fact."""
-    if not state:
+    """Whether the official layer can be told at all: a document no older than rule 2's 60 s, with its
+    list of messages, and RCB's and RSO's feeds both readable. Without it "no message" would be a
+    guess, not a fact."""
+    if not readable(state) or not isinstance(state.get("official"), list):
         return False
-    age = age_s(state, now)
-    sources = (state.get("health") or {}).get("sources") or {}
-    return age is not None and age <= MAX_AGE_S and all(
-        (sources.get(name) or {}).get("status") != "unknown" for name in ("rcb", "rso"))
+    sources = state["health"].get("sources")
+    return (age_s(state, now) <= MAX_AGE_S and isinstance(sources, dict)
+            and all(isinstance(sources.get(n), dict) and sources[n].get("status") in ("ok", "degraded")
+                    for n in ("rcb", "rso"))
+            and all(_readable_message(it) for it in state["official"]))
+
+
+VOIVODESHIPS = frozenset("""
+    dolnoslaskie kujawsko-pomorskie lodzkie lubelskie lubuskie malopolskie mazowieckie opolskie
+    podkarpackie podlaskie pomorskie slaskie swietokrzyskie warminsko-mazurskie wielkopolskie zachodniopomorskie
+""".split())
+
+
+def _sending_time(value) -> bool:
+    # A bare date would acquire midnight UTC and could end the alert twelve hours too soon.
+    return (isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                                                   r"(?:[.][0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})", value) is not None
+            and _parse(value) is not None)
+
+
+def _readable_message(it: dict) -> bool:
+    if (not isinstance(it, dict) or not isinstance(it.get("source"), str) or not it["source"].strip()
+            or not isinstance(it.get("class"), str) or not it["class"].strip()
+            or not isinstance(it.get("cancelled", False), bool)):
+        return False
+    regions = it.get("regions_in_force")
+    if regions is None:
+        regions = it.get("regions")
+    if not isinstance(regions, list) or not all(isinstance(r, str) and r in VOIVODESHIPS for r in regions):
+        return False
+    if it.get("cancelled") or it["class"] in ("exercise", "cancellation"):
+        return True
+    if not regions:
+        return False
+    if it["source"] != "rcb":
+        return True
+    updates = it.get("updates", [])
+    if not isinstance(updates, list) or not all(isinstance(u, dict) and isinstance(u.get("ended"), bool)
+                                               for u in updates):
+        return False
+    times = [it.get("first_seen"), *(u.get("seen") for u in updates if not u["ended"])]
+    if any(t is not None for t in times):
+        return all(t is None or _sending_time(t) for t in times)
+    try:
+        return dt.date.fromisoformat(it["date"]).isoformat() == it["date"]
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 RCB_STANDS = dt.timedelta(hours=12)
@@ -246,7 +313,13 @@ def explain(lang: str, state_level: str, drivers: list[dict]) -> str:
         where = oblast(lang, d.get("oblast"), "loc")
         head = t(lang, f"Alarm {where} za granicą", f"Alarm {where}, across the border", f"Тривога {where}, за кордоном")
         raion = d.get("raion")
-        return head + (t(lang, f", rejon {raion}", f", {raion} raion", f", {raion} район") if raion else "") + f"{what}."
+        if raion and raion not in ("Kyiv", "Sevastopol"):
+            names = d.get("raion_names")
+            local = names.get(lang) if isinstance(names, dict) and lang in ("pl", "uk") else None
+            name = local or raion
+            label = name if raion == "Chornobylska zona" else t(lang, f"rejon {name}", f"{name} raion", f"{name} район")
+            head += f", {label}"
+        return head + f"{what}."
     if code == "area_warning":
         many = _pick(KIND_MANY, d.get("kind"), lang, ("nieznane obiekty", "unknown objects", "невідомі об’єкти"))
         return t(lang, f"Ostrzeżenie dla całego {oblast(lang, d.get('oblast'), 'gen')}: {many}. Źródło nie zna ich pozycji.",
@@ -275,15 +348,27 @@ def attribution(state: dict | None, lang: str = "en") -> str:
     return "SanAlert (sanalert.pl), " + (named or "NEPTUN (https://neptun.in.ua)")
 
 
-def summary(state: dict | None, cell: str, voivodeship: str | None, now: dt.datetime, lang: str) -> dict:
+def extra_regions(mapping: object, cell: str, owner: str | None) -> list[str] | None:
+    """A missing cell in a verified mapping means no neighbours. A missing mapping is unknown."""
+    if not isinstance(mapping, dict) or not isinstance(owner, str) or owner not in VOIVODESHIPS:
+        return None
+    regions = mapping.get(cell, [])
+    if not isinstance(regions, list) or not all(isinstance(v, str) and v != owner and v in VOIVODESHIPS for v in regions):
+        return None
+    return regions
+
+
+def summary(state: dict | None, cell: str, voivodeship: str | None, now: dt.datetime, lang: str,
+            others: list[str] | None = None) -> dict:
     """Everything the entities show for one place, worked out once per update."""
     in_poland = voivodeship is not None
     lvl = level(state, cell, in_poland, now)
-    info = ((state or {}).get("cells") or {}).get(cell) or {}
     raised = lvl in ("activity", "approaching", "near")
+    info = state["cells"][cell] if raised else {}
     drivers = (info.get("drivers") or []) if raised else []
     first = drivers[0] if drivers else {}
     age = age_s(state, now) if state else None
+    available = official_available(state, now)
     return {
         "level": lvl,
         "rank": LEVELS.index(lvl) if lvl in LEVELS else None,
@@ -305,8 +390,14 @@ def summary(state: dict | None, cell: str, voivodeship: str | None, now: dt.date
         "generated_at": (state or {}).get("generated_at"),
         "cell": cell,
         "voivodeship": voivodeship,
+        "official_note": t(lang,
+            "Te komunikaty są dla województwa, do którego należy kwadrat z Twoim miejscem. Zanim uznasz, że żadnego nie ma, sprawdź też other_voivodeships. null oznacza, że nie wiemy.",
+            "These messages are for the voivodeship your place's square belongs to. Before you take it that there are none, check other_voivodeships too. null means we cannot tell.",
+            "Ці повідомлення стосуються воєводства, до якого належить квадрат із вашим місцем. Перш ніж вирішити, що повідомлень немає, перевірте також other_voivodeships. null означає, що ми не знаємо."),
         # None, not [], when the official layer cannot be told: an old document is not "no message".
-        "official": current_official(state, voivodeship, now) if official_available(state, now) else None,
+        "official": current_official(state, voivodeship, now) if available else None,
+        # Keep the owner’s binary sensor and tier intact. Each extra region has its own messages.
+        "other_voivodeships": {v: current_official(state, v, now) for v in others} if available and isinstance(others, list) else None,
         "notice": notice(state, lang),
         "attribution": attribution(state, lang),
     }
